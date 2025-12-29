@@ -1,0 +1,549 @@
+/*
+   Protocol:    TCP Protocol with SYN Flood Attack Model
+   Modeler:     GitHub Copilot
+   Date:        December 2024
+
+   Status:      Complete
+
+   Description: 
+   This Tamarin model captures the complete TCP protocol including:
+   - TCP 3-way handshake (SYN, SYN-ACK, ACK)
+   - TCP data transfer
+   - TCP connection termination (FIN, FIN-ACK, ACK)
+   - TCP SYN Flood attack modeling
+   
+   The model demonstrates how an attacker can exhaust server resources
+   by sending many SYN packets without completing the handshake.
+*/
+
+theory TCP_SYN_Flood
+begin
+
+builtins: hashing, asymmetric-encryption
+
+/*
+ * ============================================================
+ * FUNCTION DECLARATIONS
+ * ============================================================
+ */
+
+// TCP checksum function (abstracted)
+functions: checksum/1
+
+// Sequence number operations (abstracted as functions)
+functions: next_seq/1    // Get next sequence number
+functions: ack_for/1     // Get acknowledgment number for a sequence
+
+/*
+ * ============================================================
+ * TCP PACKET STRUCTURE (Modeled as tuples)
+ * ============================================================
+ * TCP Packet: <src_port, dst_port, seq_num, ack_num, flags, payload>
+ * Flags: 'SYN', 'ACK', 'SYN_ACK', 'FIN', 'FIN_ACK', 'RST', 'DATA'
+ */
+
+/*
+ * ============================================================
+ * SERVER INITIALIZATION AND STATE
+ * ============================================================
+ */
+
+// Initialize a TCP server listening on a port
+// Server has limited connection slots (backlog queue)
+rule Server_Init:
+    [ Fr(~server_id) ]
+  -->
+    [ !Server($ServerIP, $Port, ~server_id)
+    , ServerBacklog($ServerIP, $Port, 'empty')        // Connection backlog queue
+    , ServerConnectionCount($ServerIP, $Port, 'zero') // Track number of half-open connections
+    , ServerMaxConnections($ServerIP, $Port, 'limit') // Maximum connections (abstracted)
+    ]
+
+// Initialize a client
+rule Client_Init:
+    [ Fr(~client_id) ]
+  -->
+    [ !Client($ClientIP, ~client_id) ]
+
+/*
+ * ============================================================
+ * COMPLETE TCP 3-WAY HANDSHAKE (Normal Operation)
+ * ============================================================
+ */
+
+// Step 1: Client sends SYN packet to initiate connection
+rule TCP_Client_Send_SYN:
+    let
+        syn_packet = <$ClientIP, ~src_port, $ServerIP, $dst_port, ~isn, 'zero', 'SYN', 'null'>
+    in
+    [ !Client($ClientIP, client_id)
+    , !Server($ServerIP, $dst_port, server_id)
+    , Fr(~src_port)       // Ephemeral source port
+    , Fr(~isn)            // Initial Sequence Number
+    , Fr(~conn_id)        // Connection identifier
+    ]
+  --[ ClientSendSYN($ClientIP, $ServerIP, ~isn, ~conn_id)
+    , Initiated($ClientIP, $ServerIP, ~conn_id)
+    ]->
+    [ Out(syn_packet)
+    , ClientState_SYN_SENT($ClientIP, ~src_port, $ServerIP, $dst_port, ~isn, ~conn_id)
+    ]
+
+// Step 2: Server receives SYN and sends SYN-ACK
+// This creates a half-open connection (TCB entry in SYN_RECEIVED state)
+rule TCP_Server_Receive_SYN_Send_SYNACK:
+    let
+        syn_packet = <client_ip, client_port, $ServerIP, $Port, client_isn, 'zero', 'SYN', 'null'>
+        synack_packet = <$ServerIP, $Port, client_ip, client_port, ~server_isn, ack_for(client_isn), 'SYN_ACK', 'null'>
+    in
+    [ In(syn_packet)
+    , !Server($ServerIP, $Port, server_id)
+    , Fr(~server_isn)     // Server's Initial Sequence Number
+    , Fr(~tcb_id)         // Transmission Control Block ID
+    ]
+  --[ ServerReceiveSYN($ServerIP, client_ip, client_isn)
+    , ServerSendSYNACK($ServerIP, client_ip, ~server_isn)
+    , HalfOpenConnection($ServerIP, client_ip, ~tcb_id)  // Half-open connection created
+    , ResourceAllocated($ServerIP, ~tcb_id)              // Server allocates resources
+    ]->
+    [ Out(synack_packet)
+    , ServerState_SYN_RECEIVED($ServerIP, $Port, client_ip, client_port, client_isn, ~server_isn, ~tcb_id)
+    // TCB (Transmission Control Block) entry created - consumes server resources
+    , TCB_Entry($ServerIP, ~tcb_id, client_ip, client_port, 'SYN_RECEIVED')
+    ]
+
+// Step 3: Client receives SYN-ACK and sends ACK (Connection Established)
+rule TCP_Client_Receive_SYNACK_Send_ACK:
+    let
+        synack_packet = <$ServerIP, server_port, $ClientIP, client_port, server_isn, expected_ack, 'SYN_ACK', 'null'>
+        ack_packet = <$ClientIP, client_port, $ServerIP, server_port, next_seq(client_isn), ack_for(server_isn), 'ACK', 'null'>
+    in
+    [ In(synack_packet)
+    , ClientState_SYN_SENT($ClientIP, client_port, $ServerIP, server_port, client_isn, conn_id)
+    ]
+  --[ ClientReceiveSYNACK($ClientIP, $ServerIP, server_isn)
+    , ClientSendACK($ClientIP, $ServerIP, conn_id)
+    , ClientConnectionEstablished($ClientIP, $ServerIP, conn_id)
+    ]->
+    [ Out(ack_packet)
+    , ClientState_ESTABLISHED($ClientIP, client_port, $ServerIP, server_port, next_seq(client_isn), ack_for(server_isn), conn_id)
+    ]
+
+// Step 4: Server receives ACK - Connection fully established
+rule TCP_Server_Receive_ACK_Established:
+    let
+        ack_packet = <client_ip, client_port, $ServerIP, $Port, client_seq, server_ack, 'ACK', 'null'>
+    in
+    [ In(ack_packet)
+    , ServerState_SYN_RECEIVED($ServerIP, $Port, client_ip, client_port, client_isn, server_isn, tcb_id)
+    , TCB_Entry($ServerIP, tcb_id, client_ip, client_port, 'SYN_RECEIVED')
+    ]
+  --[ ServerReceiveACK($ServerIP, client_ip)
+    , ServerConnectionEstablished($ServerIP, client_ip, tcb_id)
+    , HalfOpenConnectionCompleted($ServerIP, tcb_id)  // Half-open connection completed
+    , ResourceFreedFromBacklog($ServerIP, tcb_id)     // Backlog slot freed
+    ]->
+    [ ServerState_ESTABLISHED($ServerIP, $Port, client_ip, client_port, server_isn, client_seq, tcb_id)
+    , TCB_Entry($ServerIP, tcb_id, client_ip, client_port, 'ESTABLISHED')
+    ]
+
+/*
+ * ============================================================
+ * TCP DATA TRANSFER
+ * ============================================================
+ */
+
+// Client sends data to server
+rule TCP_Client_Send_Data:
+    let
+        data_packet = <$ClientIP, client_port, $ServerIP, server_port, seq_num, ack_num, 'DATA', ~payload>
+    in
+    [ ClientState_ESTABLISHED($ClientIP, client_port, $ServerIP, server_port, seq_num, ack_num, conn_id)
+    , Fr(~payload)
+    ]
+  --[ ClientSendData($ClientIP, $ServerIP, ~payload, conn_id)
+    , DataTransmitted($ClientIP, $ServerIP, ~payload)
+    ]->
+    [ Out(data_packet)
+    , ClientState_ESTABLISHED($ClientIP, client_port, $ServerIP, server_port, next_seq(seq_num), ack_num, conn_id)
+    ]
+
+// Server receives data and sends ACK
+rule TCP_Server_Receive_Data_Send_ACK:
+    let
+        data_packet = <client_ip, client_port, $ServerIP, $Port, seq_num, ack_num, 'DATA', payload>
+        ack_response = <$ServerIP, $Port, client_ip, client_port, server_seq, ack_for(seq_num), 'ACK', 'null'>
+    in
+    [ In(data_packet)
+    , ServerState_ESTABLISHED($ServerIP, $Port, client_ip, client_port, server_seq, client_seq, tcb_id)
+    ]
+  --[ ServerReceiveData($ServerIP, client_ip, payload)
+    , ServerSendDataACK($ServerIP, client_ip)
+    , DataReceived($ServerIP, payload)
+    ]->
+    [ Out(ack_response)
+    , ServerState_ESTABLISHED($ServerIP, $Port, client_ip, client_port, server_seq, ack_for(seq_num), tcb_id)
+    ]
+
+// Server sends data to client
+rule TCP_Server_Send_Data:
+    let
+        data_packet = <$ServerIP, $Port, client_ip, client_port, server_seq, ack_num, 'DATA', ~payload>
+    in
+    [ ServerState_ESTABLISHED($ServerIP, $Port, client_ip, client_port, server_seq, ack_num, tcb_id)
+    , Fr(~payload)
+    ]
+  --[ ServerSendData($ServerIP, client_ip, ~payload)
+    ]->
+    [ Out(data_packet)
+    , ServerState_ESTABLISHED($ServerIP, $Port, client_ip, client_port, next_seq(server_seq), ack_num, tcb_id)
+    ]
+
+// Client receives data and sends ACK
+rule TCP_Client_Receive_Data_Send_ACK:
+    let
+        data_packet = <$ServerIP, server_port, $ClientIP, client_port, seq_num, ack_num, 'DATA', payload>
+        ack_response = <$ClientIP, client_port, $ServerIP, server_port, client_seq, ack_for(seq_num), 'ACK', 'null'>
+    in
+    [ In(data_packet)
+    , ClientState_ESTABLISHED($ClientIP, client_port, $ServerIP, server_port, client_seq, server_ack, conn_id)
+    ]
+  --[ ClientReceiveData($ClientIP, $ServerIP, payload)
+    , ClientSendDataACK($ClientIP, $ServerIP)
+    ]->
+    [ Out(ack_response)
+    , ClientState_ESTABLISHED($ClientIP, client_port, $ServerIP, server_port, client_seq, ack_for(seq_num), conn_id)
+    ]
+
+/*
+ * ============================================================
+ * TCP CONNECTION TERMINATION (4-way handshake)
+ * ============================================================
+ */
+
+// Client initiates connection close (sends FIN)
+rule TCP_Client_Send_FIN:
+    let
+        fin_packet = <$ClientIP, client_port, $ServerIP, server_port, seq_num, ack_num, 'FIN', 'null'>
+    in
+    [ ClientState_ESTABLISHED($ClientIP, client_port, $ServerIP, server_port, seq_num, ack_num, conn_id) ]
+  --[ ClientSendFIN($ClientIP, $ServerIP, conn_id)
+    , ClientInitiateClose($ClientIP, conn_id)
+    ]->
+    [ Out(fin_packet)
+    , ClientState_FIN_WAIT_1($ClientIP, client_port, $ServerIP, server_port, seq_num, ack_num, conn_id)
+    ]
+
+// Server receives FIN and sends ACK
+rule TCP_Server_Receive_FIN_Send_ACK:
+    let
+        fin_packet = <client_ip, client_port, $ServerIP, $Port, seq_num, ack_num, 'FIN', 'null'>
+        ack_packet = <$ServerIP, $Port, client_ip, client_port, server_seq, ack_for(seq_num), 'ACK', 'null'>
+    in
+    [ In(fin_packet)
+    , ServerState_ESTABLISHED($ServerIP, $Port, client_ip, client_port, server_seq, client_seq, tcb_id)
+    ]
+  --[ ServerReceiveFIN($ServerIP, client_ip)
+    , ServerSendFINACK($ServerIP, client_ip)
+    ]->
+    [ Out(ack_packet)
+    , ServerState_CLOSE_WAIT($ServerIP, $Port, client_ip, client_port, server_seq, ack_for(seq_num), tcb_id)
+    ]
+
+// Server sends its own FIN
+rule TCP_Server_Send_FIN:
+    let
+        fin_packet = <$ServerIP, $Port, client_ip, client_port, server_seq, ack_num, 'FIN', 'null'>
+    in
+    [ ServerState_CLOSE_WAIT($ServerIP, $Port, client_ip, client_port, server_seq, ack_num, tcb_id) ]
+  --[ ServerSendFIN($ServerIP, client_ip) ]->
+    [ Out(fin_packet)
+    , ServerState_LAST_ACK($ServerIP, $Port, client_ip, client_port, server_seq, ack_num, tcb_id)
+    , TCB_Entry($ServerIP, tcb_id, client_ip, client_port, 'LAST_ACK')
+    ]
+
+// Client receives ACK for its FIN
+rule TCP_Client_Receive_FIN_ACK:
+    let
+        ack_packet = <$ServerIP, server_port, $ClientIP, client_port, server_seq, ack_num, 'ACK', 'null'>
+    in
+    [ In(ack_packet)
+    , ClientState_FIN_WAIT_1($ClientIP, client_port, $ServerIP, server_port, client_seq, client_ack, conn_id)
+    ]
+  --[ ClientReceiveFINACK($ClientIP, $ServerIP) ]->
+    [ ClientState_FIN_WAIT_2($ClientIP, client_port, $ServerIP, server_port, client_seq, ack_num, conn_id)
+    ]
+
+// Client receives server's FIN and sends final ACK
+rule TCP_Client_Receive_FIN_Send_ACK:
+    let
+        fin_packet = <$ServerIP, server_port, $ClientIP, client_port, seq_num, ack_num, 'FIN', 'null'>
+        ack_packet = <$ClientIP, client_port, $ServerIP, server_port, client_seq, ack_for(seq_num), 'ACK', 'null'>
+    in
+    [ In(fin_packet)
+    , ClientState_FIN_WAIT_2($ClientIP, client_port, $ServerIP, server_port, client_seq, client_ack, conn_id)
+    ]
+  --[ ClientReceiveServerFIN($ClientIP, $ServerIP)
+    , ClientSendFinalACK($ClientIP, $ServerIP, conn_id)
+    , ConnectionClosed($ClientIP, $ServerIP, conn_id)
+    ]->
+    [ Out(ack_packet)
+    , ClientState_TIME_WAIT($ClientIP, client_port, $ServerIP, server_port, conn_id)
+    ]
+
+// Server receives final ACK - connection fully closed
+rule TCP_Server_Receive_Final_ACK:
+    let
+        ack_packet = <client_ip, client_port, $ServerIP, $Port, client_seq, ack_num, 'ACK', 'null'>
+    in
+    [ In(ack_packet)
+    , ServerState_LAST_ACK($ServerIP, $Port, client_ip, client_port, server_seq, server_ack, tcb_id)
+    , TCB_Entry($ServerIP, tcb_id, client_ip, client_port, 'LAST_ACK')
+    ]
+  --[ ServerReceiveFinalACK($ServerIP, client_ip)
+    , ServerConnectionClosed($ServerIP, client_ip, tcb_id)
+    , TCB_Released($ServerIP, tcb_id)   // TCB resources released
+    ]->
+    [ ServerState_CLOSED($ServerIP, $Port, client_ip, client_port, tcb_id)
+    ]
+
+// Client exits TIME_WAIT state
+rule TCP_Client_Close_Complete:
+    [ ClientState_TIME_WAIT($ClientIP, client_port, $ServerIP, server_port, conn_id) ]
+  --[ ClientConnectionClosed($ClientIP, $ServerIP, conn_id) ]->
+    [ ClientState_CLOSED($ClientIP, client_port, $ServerIP, server_port, conn_id)
+    ]
+
+/*
+ * ============================================================
+ * TCP RST (Reset) HANDLING
+ * ============================================================
+ */
+
+// Server can send RST to reject connection
+rule TCP_Server_Send_RST:
+    let
+        rst_packet = <$ServerIP, $Port, client_ip, client_port, 'zero', 'zero', 'RST', 'null'>
+    in
+    [ ServerState_SYN_RECEIVED($ServerIP, $Port, client_ip, client_port, client_isn, server_isn, tcb_id)
+    , TCB_Entry($ServerIP, tcb_id, client_ip, client_port, 'SYN_RECEIVED')
+    ]
+  --[ ServerSendRST($ServerIP, client_ip)
+    , ConnectionReset($ServerIP, client_ip, tcb_id)
+    , TCB_Released($ServerIP, tcb_id)
+    ]->
+    [ Out(rst_packet)
+    ]
+
+// Client receives RST
+rule TCP_Client_Receive_RST:
+    let
+        rst_packet = <$ServerIP, server_port, $ClientIP, client_port, seq, ack, 'RST', 'null'>
+    in
+    [ In(rst_packet)
+    , ClientState_SYN_SENT($ClientIP, client_port, $ServerIP, server_port, client_isn, conn_id)
+    ]
+  --[ ClientReceiveRST($ClientIP, $ServerIP)
+    , ClientConnectionReset($ClientIP, conn_id)
+    ]->
+    [ ClientState_CLOSED($ClientIP, client_port, $ServerIP, server_port, conn_id)
+    ]
+
+/*
+ * ============================================================
+ * SYN FLOOD ATTACK MODELING
+ * ============================================================
+ */
+
+// Attacker sends SYN with spoofed source IP (SYN Flood Attack)
+// The attacker does NOT complete the handshake
+rule Attacker_Send_Spoofed_SYN:
+    let
+        // Attacker spoofs source IP address
+        spoofed_syn = <~spoofed_ip, ~spoofed_port, $ServerIP, $Port, ~fake_isn, 'zero', 'SYN', 'null'>
+    in
+    [ !Server($ServerIP, $Port, server_id)
+    , Fr(~spoofed_ip)      // Fake/spoofed source IP
+    , Fr(~spoofed_port)    // Fake source port
+    , Fr(~fake_isn)        // Fake ISN
+    , Fr(~attack_id)       // Unique attack identifier
+    ]
+  --[ AttackerSendSpoofedSYN($ServerIP, ~spoofed_ip, ~attack_id)
+    , SYNFloodPacket($ServerIP, ~attack_id)
+    , MaliciousSYN(~spoofed_ip, $ServerIP)
+    ]->
+    [ Out(spoofed_syn)
+    , AttackInProgress($ServerIP, ~attack_id)
+    ]
+
+// Server receives spoofed SYN and allocates resources (victim behavior)
+// The SYN-ACK will go to the spoofed IP, which won't respond
+rule TCP_Server_Receive_Spoofed_SYN:
+    let
+        spoofed_syn = <spoofed_ip, spoofed_port, $ServerIP, $Port, fake_isn, 'zero', 'SYN', 'null'>
+        synack_response = <$ServerIP, $Port, spoofed_ip, spoofed_port, ~server_isn, ack_for(fake_isn), 'SYN_ACK', 'null'>
+    in
+    [ In(spoofed_syn)
+    , !Server($ServerIP, $Port, server_id)
+    , Fr(~server_isn)
+    , Fr(~tcb_id)
+    ]
+  --[ ServerReceiveSpoofedSYN($ServerIP, spoofed_ip)
+    , VictimResourceAllocation($ServerIP, ~tcb_id)        // Resources allocated
+    , HalfOpenConnectionFromAttack($ServerIP, ~tcb_id)    // Half-open connection (will timeout)
+    , BacklogQueueEntry($ServerIP, ~tcb_id)               // Entry in backlog queue
+    ]->
+    [ Out(synack_response)
+    // TCB entry created - this consumes memory and backlog slot
+    , ServerState_SYN_RECEIVED($ServerIP, $Port, spoofed_ip, spoofed_port, fake_isn, ~server_isn, ~tcb_id)
+    , TCB_Entry($ServerIP, ~tcb_id, spoofed_ip, spoofed_port, 'SYN_RECEIVED')
+    , HalfOpenFromAttack($ServerIP, ~tcb_id)  // Mark as potentially from attack
+    ]
+
+// Model SYN-ACK retransmission (server keeps trying)
+rule TCP_Server_Retransmit_SYNACK:
+    let
+        synack_retrans = <$ServerIP, $Port, client_ip, client_port, server_isn, ack_for(client_isn), 'SYN_ACK', 'null'>
+    in
+    [ ServerState_SYN_RECEIVED($ServerIP, $Port, client_ip, client_port, client_isn, server_isn, tcb_id)
+    , TCB_Entry($ServerIP, tcb_id, client_ip, client_port, 'SYN_RECEIVED')
+    ]
+  --[ SYNACKRetransmission($ServerIP, client_ip, tcb_id)
+    , WastingServerResources($ServerIP, tcb_id)
+    ]->
+    [ Out(synack_retrans)
+    , ServerState_SYN_RECEIVED($ServerIP, $Port, client_ip, client_port, client_isn, server_isn, tcb_id)
+    , TCB_Entry($ServerIP, tcb_id, client_ip, client_port, 'SYN_RECEIVED')
+    ]
+
+// Half-open connection timeout (cleanup after attack)
+rule TCP_Server_HalfOpen_Timeout:
+    [ ServerState_SYN_RECEIVED($ServerIP, $Port, client_ip, client_port, client_isn, server_isn, tcb_id)
+    , TCB_Entry($ServerIP, tcb_id, client_ip, client_port, 'SYN_RECEIVED')
+    , HalfOpenFromAttack($ServerIP, tcb_id)
+    ]
+  --[ HalfOpenTimeout($ServerIP, tcb_id)
+    , TCB_Released($ServerIP, tcb_id)
+    , ResourceFreedAfterTimeout($ServerIP, tcb_id)
+    ]->
+    [ ]
+
+/*
+ * ============================================================
+ * DENIAL OF SERVICE EFFECT MODELING
+ * ============================================================
+ */
+
+// Model: Legitimate client unable to connect due to exhausted backlog
+// This rule models the effect of successful SYN flood attack
+rule Legitimate_Client_Connection_Rejected:
+    let
+        syn_packet = <$ClientIP, ~src_port, $ServerIP, $Port, ~isn, 'zero', 'SYN', 'null'>
+    in
+    [ !Client($ClientIP, client_id)
+    , !Server($ServerIP, $Port, server_id)
+    , Fr(~src_port)
+    , Fr(~isn)
+    , HalfOpenFromAttack($ServerIP, tcb_id)  // Server has half-open connections from attack
+    ]
+  --[ LegitimateClientBlocked($ClientIP, $ServerIP)
+    , ServiceDenied($ClientIP, $ServerIP)
+    , DoSEffectAchieved($ServerIP)
+    ]->
+    [ Out(syn_packet)
+    , ClientConnectionFailed($ClientIP, $ServerIP)
+    , HalfOpenFromAttack($ServerIP, tcb_id)  // Attack connections still exist
+    ]
+
+/*
+ * ============================================================
+ * SECURITY PROPERTIES AND LEMMAS
+ * ============================================================
+ */
+
+// Sanity check: Normal TCP handshake can complete
+lemma TCP_Handshake_Possible:
+  exists-trace
+    "Ex client server conn_id tcb_id #i #j.
+      ClientConnectionEstablished(client, server, conn_id) @ #i &
+      ServerConnectionEstablished(server, client, tcb_id) @ #j"
+
+// Sanity check: Data transfer is possible after connection
+lemma Data_Transfer_Possible:
+  exists-trace
+    "Ex client server payload conn_id #i #j.
+      ClientConnectionEstablished(client, server, conn_id) @ #i &
+      DataTransmitted(client, server, payload) @ #j &
+      #i < #j"
+
+// Sanity check: Connection can be properly closed
+lemma Connection_Close_Possible:
+  exists-trace
+    "Ex client server conn_id #i #j.
+      ClientConnectionEstablished(client, server, conn_id) @ #i &
+      ConnectionClosed(client, server, conn_id) @ #j &
+      #i < #j"
+
+// Attack property: SYN flood can cause resource allocation
+lemma SYN_Flood_Causes_Resource_Allocation:
+  exists-trace
+    "Ex server tcb_id #i.
+      VictimResourceAllocation(server, tcb_id) @ #i"
+
+// Attack property: SYN flood can create half-open connections
+lemma SYN_Flood_Creates_HalfOpen:
+  exists-trace
+    "Ex server tcb_id #i.
+      HalfOpenConnectionFromAttack(server, tcb_id) @ #i"
+
+// Attack property: Legitimate clients can be blocked
+lemma DoS_Effect_Achievable:
+  exists-trace
+    "Ex client server #i.
+      ServiceDenied(client, server) @ #i"
+
+// Security property: Under attack, legitimate service may be denied
+lemma SYN_Flood_Leads_To_DoS:
+  exists-trace
+    "Ex server attack_id client #i #j.
+      SYNFloodPacket(server, attack_id) @ #i &
+      ServiceDenied(client, server) @ #j &
+      #i < #j"
+
+// Invariant: Every established connection was properly initiated
+lemma Connection_Requires_Handshake:
+  "All client server conn_id #i.
+    ClientConnectionEstablished(client, server, conn_id) @ #i
+    ==> Ex isn #j. ClientSendSYN(client, server, isn, conn_id) @ #j & #j < #i"
+
+// Invariant: Server resources are allocated for every half-open connection
+lemma HalfOpen_Requires_Resources:
+  "All server tcb_id #i.
+    HalfOpenConnectionFromAttack(server, tcb_id) @ #i
+    ==> Ex #j. VictimResourceAllocation(server, tcb_id) @ #j"
+
+// Attack success: Multiple half-open connections can exist
+lemma Multiple_HalfOpen_Connections:
+  exists-trace
+    "Ex server tcb1 tcb2 #i #j.
+      HalfOpenConnectionFromAttack(server, tcb1) @ #i &
+      HalfOpenConnectionFromAttack(server, tcb2) @ #j &
+      not(tcb1 = tcb2)"
+
+// Verify that spoofed SYN leads to wasted resources
+lemma Spoofed_SYN_Wastes_Resources:
+  exists-trace
+    "Ex server ip attack_id tcb_id #i #j.
+      AttackerSendSpoofedSYN(server, ip, attack_id) @ #i &
+      VictimResourceAllocation(server, tcb_id) @ #j &
+      #i < #j"
+
+// Eventually, half-open connections from attack can timeout
+lemma Attack_Connections_Can_Timeout:
+  exists-trace
+    "Ex server tcb_id #i #j.
+      HalfOpenConnectionFromAttack(server, tcb_id) @ #i &
+      HalfOpenTimeout(server, tcb_id) @ #j &
+      #i < #j"
+
+end

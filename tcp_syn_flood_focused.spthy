@@ -1,0 +1,327 @@
+/*
+   Protocol:    TCP SYN Flood Attack - Focused Model
+   Modeler:     GitHub Copilot
+   Date:        December 2024
+
+   Status:      Complete
+
+   Description: 
+   A focused model specifically for analyzing SYN flood attacks.
+   This is a simplified version that emphasizes the attack mechanism
+   and resource exhaustion aspects.
+*/
+
+theory TCP_SYN_Flood_Focused
+begin
+
+builtins: hashing
+
+/*
+ * ============================================================
+ * FUNCTION DECLARATIONS
+ * ============================================================
+ */
+
+functions: seq_next/1    // Next sequence number
+functions: ack_of/1      // Acknowledgment for a sequence
+
+/*
+ * ============================================================
+ * INITIALIZATION
+ * ============================================================
+ */
+
+// Initialize server with limited resources (backlog capacity)
+rule Init_Server:
+    [ Fr(~sid) ]
+  -->
+    [ !Server($S, $Port, ~sid)
+    , ServerResources($S, 'available')  // Server has available resources
+    ]
+
+// Initialize legitimate client
+rule Init_Client:
+    [ Fr(~cid) ]
+  -->
+    [ !Client($C, ~cid) ]
+
+// Attacker is implicit (Dolev-Yao adversary)
+
+/*
+ * ============================================================
+ * LEGITIMATE TCP 3-WAY HANDSHAKE
+ * ============================================================
+ */
+
+// 1. Client sends SYN
+rule Client_SYN:
+    let msg = <'SYN', $C, ~port, $S, $dport, ~seq>
+    in
+    [ !Client($C, cid)
+    , !Server($S, $dport, sid)
+    , Fr(~port)
+    , Fr(~seq)
+    , Fr(~tid)
+    ]
+  --[ ClientInitiated($C, $S, ~tid) ]->
+    [ Out(msg)
+    , ClientWait($C, ~port, $S, $dport, ~seq, ~tid)
+    ]
+
+// 2. Server receives SYN, allocates resources, sends SYN-ACK
+rule Server_SYN_SYNACK:
+    let 
+        syn_msg = <'SYN', src, sport, $S, $Port, client_seq>
+        synack_msg = <'SYN_ACK', $S, $Port, src, sport, ~server_seq, ack_of(client_seq)>
+    in
+    [ In(syn_msg)
+    , !Server($S, $Port, sid)
+    , ServerResources($S, 'available')
+    , Fr(~server_seq)
+    , Fr(~tcb)
+    ]
+  --[ ServerReceivedSYN($S, src, ~tcb)
+    , TCB_Allocated($S, ~tcb)           // CRITICAL: Resources allocated
+    , HalfOpenCreated($S, src, ~tcb)    // Half-open connection created
+    ]->
+    [ Out(synack_msg)
+    , HalfOpen($S, $Port, src, sport, client_seq, ~server_seq, ~tcb)
+    , TCB($S, ~tcb, 'half_open')        // TCB in half-open state
+    , ServerResources($S, 'available')  // More connections possible (simplified)
+    ]
+
+// 3. Server receives ACK, connection established
+rule Server_ACK_Established:
+    let ack_msg = <'ACK', src, sport, $S, $Port, client_seq, server_ack>
+    in
+    [ In(ack_msg)
+    , HalfOpen($S, $Port, src, sport, orig_seq, server_seq, tcb)
+    , TCB($S, tcb, 'half_open')
+    ]
+  --[ ConnectionEstablished($S, src, tcb)
+    , HalfOpenCompleted($S, tcb)        // Half-open -> Established
+    , TCB_PromotedToEstablished($S, tcb)
+    ]->
+    [ Established($S, $Port, src, sport, tcb)
+    , TCB($S, tcb, 'established')
+    ]
+
+// Client receives SYN-ACK, sends ACK
+rule Client_SYNACK_ACK:
+    let 
+        synack_msg = <'SYN_ACK', $S, sport, $C, cport, server_seq, ack>
+        ack_msg = <'ACK', $C, cport, $S, sport, seq_next(client_seq), ack_of(server_seq)>
+    in
+    [ In(synack_msg)
+    , ClientWait($C, cport, $S, sport, client_seq, tid)
+    ]
+  --[ ClientConnected($C, $S, tid) ]->
+    [ Out(ack_msg)
+    , ClientEstablished($C, cport, $S, sport, tid)
+    ]
+
+/*
+ * ============================================================
+ * SYN FLOOD ATTACK
+ * ============================================================
+ */
+
+// Attacker sends SYN with SPOOFED source IP
+// Key insight: Attacker never completes handshake
+rule Attack_Spoofed_SYN:
+    let 
+        // Spoofed packet - source IP is fake
+        spoofed_syn = <'SYN', ~fake_ip, ~fake_port, $S, $Port, ~fake_seq>
+    in
+    [ !Server($S, $Port, sid)
+    , Fr(~fake_ip)       // Spoofed source IP
+    , Fr(~fake_port)     // Spoofed source port  
+    , Fr(~fake_seq)      // Fake sequence number
+    , Fr(~atk_id)        // Attack identifier
+    ]
+  --[ AttackSYN($S, ~fake_ip, ~atk_id)
+    , SYNFlood($S, ~atk_id)
+    ]->
+    [ Out(spoofed_syn)
+    , AttackPacketSent($S, ~atk_id)
+    ]
+
+// Server receives spoofed SYN - SAME as legitimate SYN handling
+// Server cannot distinguish spoofed from legitimate
+rule Server_Receive_Attack_SYN:
+    let 
+        attack_syn = <'SYN', spoofed_ip, spoofed_port, $S, $Port, fake_seq>
+        synack_to_nowhere = <'SYN_ACK', $S, $Port, spoofed_ip, spoofed_port, ~server_seq, ack_of(fake_seq)>
+    in
+    [ In(attack_syn)
+    , !Server($S, $Port, sid)
+    , ServerResources($S, 'available')
+    , Fr(~server_seq)
+    , Fr(~tcb)
+    ]
+  --[ ServerReceivedSYN($S, spoofed_ip, ~tcb)
+    , TCB_Allocated($S, ~tcb)                    // Resources consumed!
+    , HalfOpenCreated($S, spoofed_ip, ~tcb)
+    , VictimAllocatesResources($S, ~tcb)         // Server is victim
+    , SYN_ACK_SentToNowhere($S, spoofed_ip)      // SYN-ACK goes to fake IP
+    ]->
+    [ Out(synack_to_nowhere)                     // SYN-ACK to spoofed IP (lost)
+    , HalfOpen($S, $Port, spoofed_ip, spoofed_port, fake_seq, ~server_seq, ~tcb)
+    , TCB($S, ~tcb, 'half_open')                 // TCB stuck in half-open
+    , AttackHalfOpen($S, ~tcb, spoofed_ip)       // Mark as attack-related
+    , ServerResources($S, 'available')
+    ]
+
+// Server retransmits SYN-ACK (wasting resources)
+rule Server_Retransmit_SYNACK:
+    let synack_retry = <'SYN_ACK', $S, $Port, victim_ip, victim_port, server_seq, ack>
+    in
+    [ HalfOpen($S, $Port, victim_ip, victim_port, client_seq, server_seq, tcb)
+    , TCB($S, tcb, 'half_open')
+    ]
+  --[ RetransmitSYNACK($S, tcb)
+    , WastedCycles($S, tcb)
+    ]->
+    [ Out(synack_retry)
+    , HalfOpen($S, $Port, victim_ip, victim_port, client_seq, server_seq, tcb)
+    , TCB($S, tcb, 'half_open')
+    ]
+
+// Half-open connection times out (eventually)
+rule HalfOpen_Timeout:
+    [ HalfOpen($S, $Port, ip, port, cseq, sseq, tcb)
+    , TCB($S, tcb, 'half_open')
+    , AttackHalfOpen($S, tcb, ip)
+    ]
+  --[ Timeout($S, tcb)
+    , TCB_Released($S, tcb)
+    , ResourceReclaimed($S, tcb)
+    ]->
+    [ ServerResources($S, 'available')  // Resource freed after timeout
+    ]
+
+/*
+ * ============================================================
+ * DENIAL OF SERVICE EFFECT
+ * ============================================================
+ */
+
+// When server has many half-open connections, legitimate clients suffer
+// This models backlog exhaustion
+rule Legitimate_Client_Denied:
+    let client_syn = <'SYN', $C, ~port, $S, $dport, ~seq>
+    in
+    [ !Client($C, cid)
+    , !Server($S, $dport, sid)
+    , AttackHalfOpen($S, tcb, attacker_ip)  // Attack has consumed resources
+    , Fr(~port)
+    , Fr(~seq)
+    ]
+  --[ LegitClientDenied($C, $S)
+    , DoS_Success($S)
+    , ServiceUnavailable($S, $C)
+    ]->
+    [ Out(client_syn)                       // SYN sent but will be dropped/ignored
+    , AttackHalfOpen($S, tcb, attacker_ip)  // Attack state persists
+    , ClientDenied($C, $S)                  // Client marked as denied
+    ]
+
+/*
+ * ============================================================
+ * LEMMAS - SECURITY PROPERTIES
+ * ============================================================
+ */
+
+// ==================== SANITY CHECKS ====================
+
+// Normal TCP connection is possible
+lemma Legitimate_Connection_Works:
+  exists-trace
+    "Ex s c tcb #i.
+      ConnectionEstablished(s, c, tcb) @ #i"
+
+// Full handshake completes
+lemma Full_Handshake:
+  exists-trace
+    "Ex s c tcb tid #i #j.
+      ServerReceivedSYN(s, c, tcb) @ #i &
+      ClientConnected(c, s, tid) @ #j"
+
+// ==================== ATTACK PROPERTIES ====================
+
+// Attack can cause resource allocation
+lemma Attack_Allocates_Resources:
+  exists-trace
+    "Ex s tcb #i.
+      VictimAllocatesResources(s, tcb) @ #i"
+
+// SYN flood creates half-open connections
+lemma SYN_Flood_Creates_HalfOpen:
+  exists-trace
+    "Ex s ip tcb #i.
+      HalfOpenCreated(s, ip, tcb) @ #i &
+      (Ex atk_id #j. AttackSYN(s, ip, atk_id) @ #j)"
+
+// Multiple attack connections possible
+lemma Multiple_Attack_Connections:
+  exists-trace
+    "Ex s tcb1 tcb2 ip1 ip2 #i #j.
+      HalfOpenCreated(s, ip1, tcb1) @ #i &
+      HalfOpenCreated(s, ip2, tcb2) @ #j &
+      not(tcb1 = tcb2)"
+
+// Denial of service is achievable
+lemma DoS_Achievable:
+  exists-trace
+    "Ex s #i.
+      DoS_Success(s) @ #i"
+
+// Complete attack chain
+lemma Complete_Attack_Chain:
+  exists-trace
+    "Ex s c ip atk_id tcb #i #j #k.
+      AttackSYN(s, ip, atk_id) @ #i &
+      VictimAllocatesResources(s, tcb) @ #j &
+      LegitClientDenied(c, s) @ #k &
+      #i < #j &
+      #j < #k"
+
+// ==================== INVARIANTS ====================
+
+// Every TCB allocation corresponds to a SYN receipt
+lemma TCB_Requires_SYN:
+  "All s tcb #i.
+    TCB_Allocated(s, tcb) @ #i
+    ==> (Ex ip #j. ServerReceivedSYN(s, ip, tcb) @ #j & #j = #i)"
+
+// Resources are eventually reclaimed on timeout
+lemma Resources_Eventually_Freed:
+  exists-trace
+    "Ex s tcb #i #j.
+      TCB_Allocated(s, tcb) @ #i &
+      TCB_Released(s, tcb) @ #j &
+      #i < #j"
+
+// Attack connection does not complete (no ACK from spoofed IP)
+lemma Attack_Never_Completes:
+  "All s spoofed_ip tcb atk_id #i #j.
+    (AttackSYN(s, spoofed_ip, atk_id) @ #i &
+     HalfOpenCreated(s, spoofed_ip, tcb) @ #j)
+    ==> not(Ex #k. HalfOpenCompleted(s, tcb) @ #k)"
+
+// ==================== SECURITY PROPERTIES ====================
+
+// If DoS succeeded, there was an attack
+lemma DoS_Implies_Attack:
+  "All s #i.
+    DoS_Success(s) @ #i
+    ==> (Ex ip atk_id #j. AttackSYN(s, ip, atk_id) @ #j & #j < #i)"
+
+// Server cannot prevent resource allocation for unknown SYN
+// (This is the fundamental vulnerability)
+lemma Vulnerability_SYN_Allocates:
+  "All s ip tcb #i.
+    ServerReceivedSYN(s, ip, tcb) @ #i
+    ==> TCB_Allocated(s, tcb) @ #i"
+
+end
